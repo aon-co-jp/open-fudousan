@@ -108,7 +108,71 @@ fn parse_usize_param(
     }
 }
 
-fn route(method: &Method, path: &str, query: &str, state: &AppState) -> Response<BoxBody> {
+/// 公開の入口(Versionless Connect、REST全廃方針): `POST /open_fudousan.Property/<Method>`、本文はJSON。
+/// Search {area, budget_max, limit, offset} / Get {id} / ExportForCad {id}。旧REST(`/v1/properties/...`)は404。
+fn route(method: &Method, path: &str, _query: &str, body: &[u8], state: &AppState) -> Response<BoxBody> {
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    match segments.as_slice() {
+        ["healthz"] if *method == Method::GET => dispatch(method, path, "", state),
+        ["open_fudousan.Property", rpc] => {
+            if *method != Method::POST {
+                return json_response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &serde_json::json!({ "error": "method_not_allowed", "message": "Connect calls use POST" }),
+                );
+            }
+            let j: serde_json::Value = if body.iter().all(|b| b.is_ascii_whitespace()) {
+                serde_json::json!({})
+            } else {
+                match serde_json::from_slice(body) {
+                    Ok(v) => v,
+                    Err(e) => return bad_request("body", &format!("invalid JSON: {e}")),
+                }
+            };
+            let id = j.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            match *rpc {
+                "Search" => {
+                    let mut q = Vec::new();
+                    if let Some(o) = j.as_object() {
+                        for (k, v) in o {
+                            let val = match v {
+                                serde_json::Value::String(t) => t.clone(),
+                                serde_json::Value::Number(n) => n.to_string(),
+                                _ => continue,
+                            };
+                            q.push(format!("{}={}", percent_encode(k), percent_encode(&val)));
+                        }
+                    }
+                    dispatch(&Method::GET, "/v1/properties/search", &q.join("&"), state)
+                }
+                "Get" => dispatch(&Method::GET, &format!("/v1/properties/{id}"), "", state),
+                "ExportForCad" => dispatch(&Method::GET, &format!("/v1/properties/{id}/export-for-cad"), "", state),
+                _ => json_response(StatusCode::NOT_FOUND, &serde_json::json!({ "error": "not_found", "message": format!("unknown method {rpc}") })),
+            }
+        }
+        _ => json_response(
+            StatusCode::NOT_FOUND,
+            &serde_json::json!({
+                "error": "not_found",
+                "message": "unknown route; use POST /open_fudousan.Property/{Search,Get,ExportForCad} or GET /healthz",
+            }),
+        ),
+    }
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            o.push(b as char);
+        } else {
+            o.push_str(&format!("%{b:02X}"));
+        }
+    }
+    o
+}
+
+fn dispatch(method: &Method, path: &str, query: &str, state: &AppState) -> Response<BoxBody> {
     if method != Method::GET {
         return json_response(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -222,10 +286,9 @@ async fn handle(
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
 
-    // consume/drop body (all endpoints here are GET, no body expected)
-    let _ = req.into_body().collect().await;
-
-    Ok(route(&method, &path, &query, &state))
+    let body = req.into_body().collect().await.map(|c| c.to_bytes()).unwrap_or_default();
+    let _ = &query;
+    Ok(route(&method, &path, &query, &body, &state))
 }
 
 #[tokio::main]
@@ -292,14 +355,14 @@ mod tests {
     #[test]
     fn healthz_returns_ok() {
         let state = test_state();
-        let resp = route(&Method::GET, "/healthz", "", &state);
+        let resp = dispatch(&Method::GET, "/healthz", "", &state);
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]
     async fn search_without_params_returns_all_dummy_properties() {
         let state = test_state();
-        let resp = route(&Method::GET, "/v1/properties/search", "", &state);
+        let resp = dispatch(&Method::GET, "/v1/properties/search", "", &state);
         assert_eq!(resp.status(), StatusCode::OK);
         let expected_count = state.properties.len();
         let json = body_json(resp).await;
@@ -310,7 +373,7 @@ mod tests {
     #[tokio::test]
     async fn search_filters_by_area_substring() {
         let state = test_state();
-        let resp = route(&Method::GET, "/v1/properties/search", "area=%E6%B8%8B%E8%B0%B7", &state); // "渋谷"
+        let resp = dispatch(&Method::GET, "/v1/properties/search", "area=%E6%B8%8B%E8%B0%B7", &state); // "渋谷"
         assert_eq!(resp.status(), StatusCode::OK);
         let json = body_json(resp).await;
         assert_eq!(json["count"], 1);
@@ -319,7 +382,7 @@ mod tests {
     #[tokio::test]
     async fn search_filters_by_budget_max() {
         let state = test_state();
-        let resp = route(&Method::GET, "/v1/properties/search", "budget_max=40000000", &state);
+        let resp = dispatch(&Method::GET, "/v1/properties/search", "budget_max=40000000", &state);
         assert_eq!(resp.status(), StatusCode::OK);
         let json = body_json(resp).await;
         let count = json["count"].as_u64().unwrap();
@@ -332,7 +395,7 @@ mod tests {
     #[tokio::test]
     async fn search_with_invalid_budget_max_returns_400_with_helpful_message() {
         let state = test_state();
-        let resp = route(&Method::GET, "/v1/properties/search", "budget_max=not-a-number", &state);
+        let resp = dispatch(&Method::GET, "/v1/properties/search", "budget_max=not-a-number", &state);
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let json = body_json(resp).await;
         assert_eq!(json["field"], "budget_max");
@@ -342,10 +405,10 @@ mod tests {
     #[tokio::test]
     async fn search_paginates_with_limit_and_offset() {
         let state = test_state();
-        let all = body_json(route(&Method::GET, "/v1/properties/search", "", &state)).await;
+        let all = body_json(dispatch(&Method::GET, "/v1/properties/search", "", &state)).await;
         let total = all["count"].as_u64().unwrap();
         assert!(total >= 2, "need at least 2 dummy properties");
-        let page = body_json(route(&Method::GET, "/v1/properties/search", "limit=1&offset=1", &state)).await;
+        let page = body_json(dispatch(&Method::GET, "/v1/properties/search", "limit=1&offset=1", &state)).await;
         assert_eq!(page["count"].as_u64().unwrap(), total);
         assert_eq!(page["returned"], 1);
         assert_eq!(page["limit"], 1);
@@ -356,7 +419,7 @@ mod tests {
     #[tokio::test]
     async fn search_with_invalid_limit_returns_400() {
         let state = test_state();
-        let resp = route(&Method::GET, "/v1/properties/search", "limit=abc", &state);
+        let resp = dispatch(&Method::GET, "/v1/properties/search", "limit=abc", &state);
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let json = body_json(resp).await;
         assert_eq!(json["field"], "limit");
@@ -365,7 +428,7 @@ mod tests {
     #[tokio::test]
     async fn get_property_by_id_returns_property() {
         let state = test_state();
-        let resp = route(&Method::GET, "/v1/properties/dummy-001", "", &state);
+        let resp = dispatch(&Method::GET, "/v1/properties/dummy-001", "", &state);
         assert_eq!(resp.status(), StatusCode::OK);
         let json = body_json(resp).await;
         assert_eq!(json["id"], "dummy-001");
@@ -374,7 +437,7 @@ mod tests {
     #[tokio::test]
     async fn get_unknown_property_returns_404_with_id_in_message() {
         let state = test_state();
-        let resp = route(&Method::GET, "/v1/properties/does-not-exist", "", &state);
+        let resp = dispatch(&Method::GET, "/v1/properties/does-not-exist", "", &state);
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let json = body_json(resp).await;
         assert!(json["message"].as_str().unwrap().contains("does-not-exist"));
@@ -383,14 +446,14 @@ mod tests {
     #[test]
     fn export_for_cad_unknown_property_returns_404() {
         let state = test_state();
-        let resp = route(&Method::GET, "/v1/properties/does-not-exist/export-for-cad", "", &state);
+        let resp = dispatch(&Method::GET, "/v1/properties/does-not-exist/export-for-cad", "", &state);
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn export_for_cad_known_property_includes_dummy_flag() {
         let state = test_state();
-        let resp = route(&Method::GET, "/v1/properties/dummy-001/export-for-cad", "", &state);
+        let resp = dispatch(&Method::GET, "/v1/properties/dummy-001/export-for-cad", "", &state);
         assert_eq!(resp.status(), StatusCode::OK);
         let json = body_json(resp).await;
         assert_eq!(json["is_dummy_data"], true);
@@ -400,7 +463,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_route_returns_404_with_endpoint_hint() {
         let state = test_state();
-        let resp = route(&Method::GET, "/nonexistent", "", &state);
+        let resp = dispatch(&Method::GET, "/nonexistent", "", &state);
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         let json = body_json(resp).await;
         assert!(json["message"].as_str().unwrap().contains("/v1/properties/search"));
@@ -409,7 +472,21 @@ mod tests {
     #[test]
     fn non_get_method_returns_405() {
         let state = test_state();
-        let resp = route(&Method::POST, "/v1/properties/search", "", &state);
+        let resp = dispatch(&Method::POST, "/v1/properties/search", "", &state);
         assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn connect_roundtrip_and_old_rest_is_404() {
+        let state = test_state();
+        let r = route(&Method::POST, "/open_fudousan.Property/Search", "", br#"{"limit":1}"#, &state);
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = route(&Method::POST, "/open_fudousan.Property/Get", "", br#"{"id":"dummy-001"}"#, &state);
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = route(&Method::GET, "/open_fudousan.Property/Search", "", b"", &state);
+        assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+        for p in ["/v1/properties/search", "/v1/properties/dummy-001", "/v1/properties/dummy-001/export-for-cad"] {
+            assert_eq!(route(&Method::GET, p, "", b"", &state).status(), StatusCode::NOT_FOUND, "{p}");
+        }
     }
 }
