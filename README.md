@@ -241,3 +241,9 @@ MIT(`LICENSE`参照)。データは全てダミーで、実在の不動産情報
 ## 2026-11-29 追記: REST 全廃(Versionless Connect へ) / REST abolished
 **日本語**: 旧 `GET /v1/properties/...`(REST)は削除し、`POST /open_fudousan.Property/Search`(`{area, budget_max, limit, offset}`)・`Get`(`{id}`)・`ExportForCad`(`{id}`)へ移しました。旧経路は404です。上の記述の `/v1/properties/...` は旧仕様。試験16件成功(旧404の試験を含む)。VPSでは動いていないため本番反映なし。
 **English**: The old `GET /v1/properties/...` REST routes were removed; use `POST /open_fudousan.Property/Search`, `Get` and `ExportForCad` with a JSON body. Old routes return 404. The `/v1/properties/...` text above describes the old spec. 16 tests pass (including the old-404 test). Not on the VPS, so no production swap.
+
+## 2026-12-05 Windows インストーラー / Windows installer
+
+**日本語**: 最新リリースに Windows 用 `.exe` インストーラー(x64、未署名)と SHA-256 を添付し、一時フォルダーへのインストールとアンインストールを確認しました。今後のタグはリリースの CI が作ります(ARM64 版は CI のビルドのみ確認)。同じ AppId(製品識別子)を保つので、新しい版を入れると旧版はその場で置き換わります。
+
+**English**: A Windows `.exe` installer (x64, unsigned) with SHA-256 is attached to the latest release; install and uninstall into a temporary folder were verified. Future tags build it in the release CI (ARM64 was only build-checked). The AppId (product id) is stable, so installing a newer version replaces the old one in place.
